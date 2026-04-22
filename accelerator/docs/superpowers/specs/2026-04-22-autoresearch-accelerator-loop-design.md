@@ -1,91 +1,98 @@
 # Autoresearch Accelerator Loop — Design
 
 Date: 2026-04-22
-Status: Approved (design phase)
+Status: Approved (design phase, revised)
 
 ## Goal
 
-Combine the Gemmini accelerator (GEMM) and FSA accelerator (attention/softmax) on a single Chipyard SoC, and run inference of a custom "AdderGPT" transformer end-to-end in simulation on macOS (Apple Silicon). An autonomous Claude Code loop drives the integration until correctness is achieved, then continues looping to optimize cycle count.
+Run inference of a custom "AdderGPT" transformer end-to-end on a Chipyard SoC that starts with a stock Gemmini accelerator and is incrementally specialized — via an autonomous Claude Code loop — into a transformer-specialized inference accelerator. The loop drives correctness first, then cycle-count minimization by moving hot software ops into Gemmini's Chisel datapath.
 
 ## Non-Goals
 
+- FSA. Dropped from scope; prior risk unjustified given Gemmini's existing transformer support.
 - FPGA or silicon deployment.
-- Training a capable language model. AdderGPT solves exactly one task: `a + b = cd`, where `a, b ∈ [0, 9]`.
-- Using the Anthropic API. The loop must use the local `claude` CLI (subscription billing) via `claude -p`.
+- Training a capable language model. AdderGPT does exactly `a + b = cd`, `a, b ∈ [0, 9]`.
+- Using the Anthropic API. Loop runs the local `claude` CLI (subscription billing) via `claude -p`.
 - Multi-platform support. macOS M-series + Docker only.
 
 ## System Components
 
 ### AdderGPT (written upfront, not loop-generated)
 
-- Tiny transformer, PyTorch.
+- Tiny int8-friendly transformer, PyTorch.
 - Vocab: `0 1 2 3 4 5 6 7 8 9 + = <pad>` (13 tokens).
-- Input format: `a + b =` (4 tokens).
-- Output format: two digits representing the 2-digit sum (with leading zero when needed).
-- Architecture target: 2 layers, 1 attention head, `d_model = 32`, `d_ff = 64`. Parameter count goal: < 20k.
-- Training: CPU, seconds, deterministic seed. All 100 input pairs enumerated (no held-out split; task is closed-form and training-to-100%-accuracy is the success criterion).
-- Export: weights flattened to a C header (`adder_weights.h`) with `int8` or `fp16` quantized tensors sized to match the Gemmini/FSA datapath.
+- Input: `a + b =` (4 tokens). Output: two digits.
+- Architecture: 2 layers, 1 attention head, `d_model = 32`, `d_ff = 64`. Parameter count < 20k.
+- Quantization-aware or post-training int8 quant, so the Gemmini datapath (typically int8 in/int32 acc) is the natural fit.
+- Training: CPU, seconds, deterministic seed. All 100 `(a, b)` pairs enumerated; success = 100% accuracy on the full set before export.
+- Export: weights to a C header (`adder_weights.h`) as int8 tensors plus per-tensor scales.
 
 ### Inference runtime
 
 - Baremetal C targeting RISC-V (RV64GC).
-- Uses Gemmini RoCC instructions for all matrix multiplies: Q/K/V projections, output projection, FFN up/down.
-- Uses FSA for the attention block: softmax(QKᵀ/√d) · V.
-- Tokenizer + greedy decode + digit lookup implemented in plain C.
-- Exit protocol: print `PASS N/10` or `FAIL`, write cycle count to a mmio-readable location, then `tohost` exit 0.
+- Every matmul issued through Gemmini RoCC (mvin / matmul / mvout, with accumulate).
+- All non-GEMM ops (embedding lookup, residual add, layernorm, softmax, GELU, sampling) start in plain C. The loop migrates them to Gemmini hardware in Phase 2.
+- Exit protocol: print `PASS N/10` or `FAIL`, print `CYCLES=<n>`, exit via `tohost`.
 
 ### SoC integration
 
-- Chipyard config combining Rocket core + Gemmini (Chisel) + FSA (SystemVerilog).
-- FSA attached as an additional RoCC coprocessor (or memory-mapped block — loop decides based on FSA repo conventions).
-- Memory map and opcode IDs committed to a single header shared by hardware and software.
-- Gemmini and FSA are included as git submodules pinned to specific commit SHAs (the loop never implicitly pulls upstream changes; version bumps are an explicit, separate task).
+- Chipyard config: Rocket core + Gemmini. No FSA.
+- Gemmini included as a git submodule pinned to a specific commit SHA.
+- Any Chisel or ISA extensions the loop adds live under `hardware/gemmini-ext/` as local overlay files, not edits inside the submodule — so Gemmini upstream stays clean.
+- Extensions register new RoCC opcodes in a single shared header used by both hardware and software.
 
 ### Simulator
 
 - Verilator build inside Docker.
-- Primary: `linux/arm64` image, native ARM Verilator.
-- Fallback: `linux/amd64` via Rosetta if any RISC-V toolchain component lacks ARM support.
-- Verilator binary lives inside the container; build artifacts cached in a named volume.
+- Primary image: `linux/amd64` under Rosetta on Apple Silicon. Chipyard's Verilator flow is well-tested on amd64.
+- Fallback: native `linux/arm64` image if Rosetta perf is unacceptable; cost is rebuilding the RISC-V toolchain for ARM.
+- Build artifacts cached in a named Docker volume.
 
 ### Loop driver
 
-- Bash script (`loop/run.sh`). No Python dependency on the host.
-- Invokes `claude -p --dangerously-skip-permissions --append-system-prompt "$(cat CLAUDE.md)"` per iteration.
-- Each iteration receives: current phase prompt, last build log tail, last sim output, last verify diagnostic.
-- Transcripts saved as JSONL to `loop/state/iter-NNN/transcript.jsonl`.
-- `git commit` on every passing iteration; `git stash` + rollback on broken builds that fail to converge within M sub-iterations.
+- Bash (`loop/run.sh`). No host Python dependency.
+- Each iteration calls `claude -p --dangerously-skip-permissions --append-system-prompt "$(cat CLAUDE.md)"`.
+- Iteration input: current phase prompt, last build log tail, last sim output, last verify diagnostic.
+- Transcripts: `loop/state/iter-NNN/transcript.jsonl`.
+- `git commit` on every passing iteration. Broken or regressing iters are `git reset --hard`'d back to the last-known-good commit before the next iter starts.
 
 ## Loop Phases
 
-### Phase 1 — Correctness
+### Phase 1 — Correctness (bring-up)
 
-- Exit criterion: `verify.sh` reports `PASS 10/10` across 10 random `(a, b)` pairs with fixed seed.
-- Max iterations: 30.
-- Wallclock budget: 8 hours.
-- Per-iteration checks, in order:
+- Goal: AdderGPT inference runs on Rocket + stock Gemmini; GEMMs on-accel, everything else in C.
+- Exit criterion: `verify.sh` reports `PASS 10/10` on 10 random `(a, b)` pairs with a fixed seed.
+- Max iterations: 20.
+- Wallclock budget: 6 hours.
+- Per-iteration gates (in order, any failure recycles the log into the next iter):
   1. `make -C hardware verilator` exits 0.
   2. `make -C software` exits 0.
   3. `sim/run.sh` exits 0 and stdout contains `PASS 10/10`.
-- Any gate failure feeds the full failing log back into the next iteration prompt.
 
-### Phase 2 — Performance
+### Phase 2 — Specialization
 
-- Baseline: cycle count from the first Phase-1-passing iteration.
+- Goal: incrementally move hot CPU-side ops into Gemmini Chisel, each move producing a cycle-count win with no correctness regression.
+- Each iteration is expected to: profile the current run, pick a hot op (layernorm, softmax, GELU, residual add, embedding gather, sampling), extend Gemmini (Chisel + RoCC opcode + C helper), and re-run.
 - Exit criteria (any):
-  - Cycles ≤ 50% of baseline.
+  - Cycles ≤ 25% of Phase-1 baseline.
   - No improvement across 5 consecutive iterations (plateau).
-  - Iteration cap: 30.
-  - Wallclock budget: 8 hours.
-- Regression guard: every Phase-2 iteration must still satisfy Phase 1 gates. A run that passes Phase 1 but regresses cycles is discarded; a run that fails Phase 1 is discarded.
-- Best-so-far cycle count committed as a git tag `best-cycles-NNN`.
+  - Iteration cap: 40.
+  - Wallclock budget: 12 hours.
+- Regression guard: every Phase-2 iter must still satisfy Phase-1 gates. Fails Phase 1 → discard. Passes Phase 1 but cycle count did not drop → discard.
+- Best-so-far cycle count tagged as `best-cycles-NNN` in git.
+
+### Phase 3 — Tuning (optional, same loop, different prompt)
+
+- Goal: squeeze additional cycles without adding new ops. Fused ops, scratchpad/mesh sizing, dataflow mode (OS vs WS), DMA prefetch tuning.
+- Exit criteria: same shape as Phase 2 (ratio target, plateau, caps).
+- Enabled only if Phase 2 ends early with budget left.
 
 ## Verification
 
-- `sim/verify.sh` owns all correctness + perf parsing. It is the single source of truth for success.
-- Correctness: greps `PASS 10/10` from stdout of the sim.
-- Cycles: reads a scalar from a known mmio address via the sim's log-on-exit, or parses a final `CYCLES=<n>` print.
-- Exit codes: `0` pass, `1` build fail, `2` sim crash, `3` wrong answer, `4` perf regression.
+- `sim/verify.sh` is the single source of truth for pass/fail.
+- Correctness: greps `PASS 10/10` from sim stdout.
+- Cycles: parses a trailing `CYCLES=<n>` line printed by the inference binary (read from the Rocket mcycle CSR around the inference region).
+- Exit codes: `0` pass, `1` build fail, `2` sim crash, `3` wrong answer, `4` perf regression (Phase 2/3 only).
 
 ## File Layout
 
@@ -102,13 +109,12 @@ accelerator/
     adder_weights.h            # generated
   software/
     main.c
-    gemmini_helpers.h
-    fsa_helpers.h
+    gemmini_helpers.h          # seeded; loop extends as new ops appear
     Makefile
   hardware/
-    chipyard-config.scala
-    fsa/                       # git submodule of FSA repo
-    gemmini/                   # git submodule of Gemmini repo
+    chipyard-config.scala      # Rocket + Gemmini config entry point
+    gemmini/                   # git submodule, pinned SHA, untouched
+    gemmini-ext/               # loop-authored Chisel overlays + opcode headers
   sim/
     build.sh
     run.sh
@@ -117,7 +123,8 @@ accelerator/
     run.sh                     # autoresearch driver
     prompts/
       phase1_correctness.md
-      phase2_performance.md
+      phase2_specialize.md
+      phase3_tune.md
     state/
       iter-NNN/
         transcript.jsonl
@@ -149,20 +156,21 @@ $(git log -1 --oneline)" \
   > loop/state/iter-${N}/transcript.jsonl
 ```
 
-- `--dangerously-skip-permissions`: required for non-interactive autonomy. Acceptable because the loop runs inside the Docker container; no host FS write outside the mounted repo.
-- No `--resume`. Each iter starts fresh; context is the injected system prompt + phase prompt + last-iteration summary. This keeps context windows small and iterations independent.
+- `--dangerously-skip-permissions`: required for non-interactive autonomy. Acceptable because the loop runs inside Docker; the only mounted writable path is the repo worktree.
+- No `--resume`. Each iter starts fresh. Context = injected system prompt + phase prompt + last-iteration summary. Keeps context windows small and iterations independent.
 
 ## Risks and Mitigations
 
-- **Docker + ARM Chipyard.** Some RISC-V toolchain pieces (notably `riscv-tools`) may not build cleanly on ARM. Mitigation: start with the official Chipyard `linux/amd64` image under Rosetta; only attempt native ARM rebuild if Rosetta sim is too slow.
-- **FSA wiring.** FSA's RoCC/bus interface may not match Gemmini's expectations. Mitigation: Phase-1 iteration 1 is dedicated to this wiring; the loop should produce a minimal "FSA responds to a noop" test before touching the full inference path.
-- **Sim wallclock.** Full inference in Verilator may take several minutes per run. Mitigation: `verify.sh` always runs the full 10-case battery; no shortcut path. Iteration budget and wallclock budget are tuned around this cost.
-- **Loop divergence.** Claude may edit files in ways that brick the workspace. Mitigation: every iter runs on a clean branch from last-known-good; unsuccessful attempts are `git reset --hard`'d.
-- **Subscription rate limits.** Non-interactive `claude -p` still counts against subscription quotas. Mitigation: configurable inter-iteration sleep; surface rate-limit errors in transcript and back off.
+- **Chipyard on macOS.** Native is fragile. Mitigation: Docker `linux/amd64` under Rosetta, which is Chipyard's well-supported path. Native ARM only if Rosetta is too slow.
+- **Sim wallclock.** Full inference in Verilator may take minutes. Mitigation: `verify.sh` always runs the full 10-case battery; iteration and wallclock budgets are tuned around this cost.
+- **Loop divergence.** Claude may edit files in ways that brick the workspace. Mitigation: each iter runs on a clean branch from last-known-good; failed attempts `git reset --hard`'d before the next iter.
+- **Phase-2 regressions masked by flaky sim.** Mitigation: cycle counts are compared only when Phase-1 PASS is clean; `verify.sh` exit code 3 (wrong answer) always outranks exit code 4 (perf regression).
+- **Subscription rate limits.** `claude -p` still counts against subscription quotas. Mitigation: configurable inter-iter sleep; surface rate-limit errors in transcript and back off.
 
 ## Out of Scope for This Spec
 
-- Migrating to Firesim / real FPGA.
-- Quantization search beyond whatever the Gemmini datapath forces (likely int8).
-- Multi-head attention > 1 head. The model is deliberately minimal.
+- FSA integration.
+- Multi-head attention beyond 1 head.
+- KV-cache hardware.
 - Any language feature beyond single-digit addition.
+- Firesim / FPGA / silicon targets.
